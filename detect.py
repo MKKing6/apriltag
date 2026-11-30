@@ -1,7 +1,15 @@
 import cv2
 import math
 import numpy as np
-from pupil_apriltags import Detector
+import time
+from pyapriltags import Detector
+from pymavlink import mavutil
+
+MAV_CONN = "udpin:0.0.0.0:14550"
+
+master = mavutil.mavlink_connection(MAV_CONN)
+master.wait_heartbeat()
+print("Connected to SITL")
 
 #Tag detector initialization
 at_detector = Detector(
@@ -16,8 +24,11 @@ at_detector = Detector(
 
 MIN_MARGIN = 20      # reject weak detections
 
+CALIB_W, CALIB_H = 1920, 1080
 # 2. Define Camera Intrinsic Parameters (From Calibration)
-camera_params = (1179.8, 1167.5, 942.8, 566.1) # [fx, fy, cx, cy]
+camera_params = (1636.2, 1625.1, 1104.6, 582.5) # [fx, fy, cx, cy]
+DETECT_W, DETECT_H = 960, 540 
+
 tag_sizes = {
     0: 0.15, #big tag
     1: 0.04, #small tag
@@ -80,30 +91,37 @@ def get_drone_offset(frame, camera_params):
     print(f"ID {chosen.tag_id} | X Distance from center: {x_dist:.2f}m | Y Distance from center: {y_dist:.2f}m | Altitude: {z_alt:.2f}m | Yaw: {yaw:.2f} Degrees")
     return x_dist, y_dist, z_alt
 
-cap = cv2.VideoCapture(0)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+def send_landing_target(x, y, z):
+    angle_x = math.atan2(x, z)                       # radians, left/right of image center
+    angle_y = math.atan2(y, z)                       # radians, up/down of image center
+    distance = math.sqrt(x*x + y*y + z*z)            # meters
+    master.mav.landing_target_send(
+        int(time.time() * 1e6),                      # time_usec
+        0,                                           # target_num
+        mavutil.mavlink.MAV_FRAME_BODY_FRD,          # frame
+        angle_x, angle_y, distance,
+        0, 0)                                        # size_x, size_y (unused)
 
+cap = cv2.VideoCapture(0)
 success, frame = cap.read()
 if not success:
     raise RuntimeError("Camera read failed")
 
-#get video resolution
 h, w = frame.shape[:2]
 print("Capture resolution:", w, h)
 
-#convert resolutions (once, before the loop)
-sx = w / 1920
-sy = h / 1080
+sx = DETECT_W / CALIB_W
+sy = DETECT_H / CALIB_H
 fx, fy, cx, cy = camera_params
 camera_params = (fx * sx, fy * sy, cx * sx, cy * sy)
 print("camera_params:", camera_params)
 
 while success:
-    get_drone_offset(frame, camera_params)
-    cv2.imshow("view", frame)
+    x, y, z = get_drone_offset(frame, camera_params)
+    if x is not None:
+        send_landing_target(x, y, z)
 
-    #on q key press stop loop (stop program)
+    cv2.imshow("view", frame)
     if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 
