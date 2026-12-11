@@ -3,6 +3,7 @@ import math
 import numpy as np
 import time
 from pyapriltags import Detector
+from picamera2 import Picamera2
 from pymavlink import mavutil
 
 MAV_CONN = "udpin:0.0.0.0:14550"
@@ -10,6 +11,8 @@ MAV_CONN = "udpin:0.0.0.0:14550"
 master = mavutil.mavlink_connection(MAV_CONN)
 master.wait_heartbeat()
 print("Connected to SITL")
+
+ACTIVE_MODES = {"LAND"}
 
 #Tag detector initialization
 at_detector = Detector(
@@ -102,30 +105,39 @@ def send_landing_target(x, y, z):
         angle_x, angle_y, distance,
         0, 0)                                        # size_x, size_y (unused)
 
-cap = cv2.VideoCapture(0)
-success, frame = cap.read()
-if not success:
-    raise RuntimeError("Camera read failed")
+picam2 = Picamera2()
+picam2.configure(picam2.create_video_configuration(
+    main={"size": (CALIB_W, CALIB_H), "format": "RGB888"}))
+picam2.start()
 
-h, w = frame.shape[:2]
-print("Capture resolution:", w, h)
-
+#convert intrinsics once, from the calibration size to the detect size
 sx = DETECT_W / CALIB_W
 sy = DETECT_H / CALIB_H
 fx, fy, cx, cy = camera_params
 camera_params = (fx * sx, fy * sy, cx * sx, cy * sy)
+print("Capture resolution:", CALIB_W, CALIB_H, "| Detect resolution:", DETECT_W, DETECT_H)
 print("camera_params:", camera_params)
 
-while success:
-    x, y, z = get_drone_offset(frame, camera_params)
-    if x is not None:
-        send_landing_target(x, y, z)
+try:
+    while True:
+        while master.recv_match(type='HEARTBEAT', blocking=False):
+            pass 
+        
+        if master.flightmode != "LAND":
+            time.sleep(.1)
+            continue
+        
+        frame = picam2.capture_array()
+        if (DETECT_W, DETECT_H) != (CALIB_W, CALIB_H):
+            frame = cv2.resize(frame, (DETECT_W, DETECT_H), interpolation=cv2.INTER_AREA)
 
-    cv2.imshow("view", frame)
-    if cv2.waitKey(1) & 0xFF == ord("q"):
-        break
+        x, y, z = get_drone_offset(frame, camera_params)
+        if x is not None:
+            send_landing_target(x, y, z)
+except KeyboardInterrupt:
+    print("Stopping")
+finally:
+    picam2.stop()
+    cv2.destroyAllWindows()
 
-    success, frame = cap.read()
 
-cap.release()
-cv2.destroyAllWindows()
